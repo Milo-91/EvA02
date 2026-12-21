@@ -1,0 +1,1 @@
+{"dataset_name": "cora_ml", "training_nodes": 20, "validation_nodes": 20, "test_nodes": 0.1, "test_split_type": "non-stratified", "training_split_type": "non-stratified", "validation_split_type": "non-stratified"}

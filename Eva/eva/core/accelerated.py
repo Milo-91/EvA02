@@ -62,6 +62,7 @@ class EvAttackAccelerated(EvAttack):
         self.prob_edge = None
         self.modified_edge_index=None
         self.control_nodes = kwargs.get("control_nodes", None)
+        print(f'my capacity right now: {capacity}')
 
     def find_optimal_perturbation(self, n_perturbations: int, **kwargs):
         evaluate_ga = lambda x: self._evaluate_sparse_perturbation(

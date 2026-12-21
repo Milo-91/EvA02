@@ -1,4 +1,5 @@
 import os
+import sys
 import yaml
 from ml_collections import ConfigDict
 from tqdm import tqdm
@@ -20,7 +21,7 @@ experiment = Experiment("AttackVanillaModel", save_git_info=False)
 experiment.logger = logger
 
 from gnn_setup.utils.configs_manager import refine_dataset_configs, refine_model_configs, refine_attack_configs
-from gnn_setup.utils.storage import load_split_files
+from gnn_setup.utils.storage import load_split_files, dated_dir
 from gnn_setup.setups.data import make_dataset_split, check_split_valid, load_dataset_split, load_dataset
 from gnn_setup.setups.models import load_model_class
 from gnn_setup.setups.models import make_trained_model, load_trained_model
@@ -51,10 +52,11 @@ def default_config():
     model_configs = None # it is a dictionary of model parameters
     retrain_models = False
 
-    attack_name = "EvAttackAccelerated"
+    attack_name = "EvA02"
     attack_configs = None
     epsilon = 0.1
     debug_active = True
+    print_population = False
     device = 'cuda' if torch.cuda.is_available() else 'cpu' 
     # for robust model
     robust_model_flag = False
@@ -68,7 +70,7 @@ def default_config():
     wandb_flag = True 
     wandb_project = "attack_models-Neurips"
     wandb_entity = "Sadegh-Research"
-    seed= 10
+    seed= 2048
     overwrite_n_edges=None
     
     subgraph_size= 500000
@@ -79,7 +81,7 @@ def run(
     dataset_name, model_name, attack_name, n_runs, inductive,
     training_nodes, validation_nodes, test_nodes, 
     training_split_type, validation_split_type, test_split_type, 
-    model_configs, attack_configs, epsilon, debug_active,
+    model_configs, attack_configs, epsilon, debug_active, print_population,
     wandb_flag, wandb_project, wandb_entity, seed, robust_model_flag, self_training, robust_training, train_attack_name, robust_epsilon, device, overwrite_n_edges, subgraph_size, surrogate_model_name):
     
     if wandb_flag:
@@ -100,7 +102,10 @@ def run(
     dataset_root = general_config.get("dataset_root", "data/")
     splits_root = general_config.get("splits_root", "splits/")
     models_root = general_config.get("models_root", "models/")
-    reports_root = general_config.get("reports_root", "reports/")
+    # Resolved once, so a run that passes midnight keeps all its splits together.
+    reports_root = dated_dir(general_config.get("reports_root", "reports/"))
+    # Ends every report name of this run, so a rerun with the same configs never overwrites it.
+    run_time = time.strftime("%H%M%S")
 
     logger.info("Experiment Started")
 
@@ -197,9 +202,26 @@ def run(
             dataset=dataset, training_idx=training_idx, unlabeled_idx=unlabeled_idx, test_idx=test_idx, 
             model=model, model_storage_name=model_storage_name, split_name=split_name, 
             inductive=inductive, debug_active=debug_active,
-            reports_root=reports_root, save=True, device=device, overwrite_n_edges=overwrite_n_edges, surrogate_model=surrogate_model)
+            reports_root=reports_root, save=True, device=device, overwrite_n_edges=overwrite_n_edges, surrogate_model=surrogate_model,
+            suffix=run_time)
         
         end = time.time()
+
+        if print_population:
+            searcher = getattr(attack_instance["attack_obj"], "searcher", None)
+            if searcher is None:
+                logger.info("Final population is unavailable for %s", attack_name)
+            else:
+                population = searcher.population
+                individuals = population.values.detach().cpu().tolist()
+                scores = population.access_evals().detach().cpu().reshape(len(individuals), -1).tolist()
+                print(f"Final population for {split_name} ({len(individuals)} individuals):")
+                for index, (edges, fitness) in enumerate(zip(individuals, scores)):
+                    print(f"  individual {index}: fitness={fitness}, edge_indices={edges}")
+                best = searcher.status.get("pop_best")
+                if best is not None:
+                    print(f"  pop_best: edge_indices={best.values.detach().cpu().tolist()}")
+                sys.stdout.flush()
         
         pert_accs.append(attack_instance["pert_acc"])
         logger.info(f"Attack's accuracy: {attack_instance['pert_acc']}")
@@ -227,6 +249,5 @@ def run(
         print("wandb.finish failed:", e)
     finally:
         # As a fallback: force exit if threads hang
-        import os, sys
         os._exit(0)
 

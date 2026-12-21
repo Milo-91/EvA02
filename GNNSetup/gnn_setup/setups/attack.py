@@ -29,6 +29,7 @@ from gnn_setup.utils.storage import attack_storage_label
 from gnn_setup.conformal.core import ConformalClassifier as CP
 from gnn_setup.conformal.scores import APSScore, TPSScore
 
+from eva.core.eva02 import EvA02
 from eva.core.evattack  import EvAttack
 from eva.core.global_attack.subgraph_evattack import EvAttackSubgraph
 from eva.core.accelerated import EvAttackAccelerated
@@ -81,6 +82,8 @@ def load_attack_class(attack_name):
         return GreedyRBCD
     if attack_name.lower() == "pga":
         return PGA
+    if attack_name.lower() == "eva02":
+        return EvA02
     
     
     
@@ -148,6 +151,16 @@ def create_attack(attack_name, attack_configs, epsilon,
     if overwrite_n_edges is not None:
         n_attack_edge = overwrite_n_edges
 
+    attack_storage_name = attack_storage_label(
+        attack_name=attack_name, model_storage_name=model_storage_name,
+        attack_configs=attack_configs, budget=overwrite_n_edges or epsilon,
+        split_name=split_name, suffix=suffix
+    )
+    if isinstance(adversary, EvA02) and debug_active and save and n_attack_edge > 0:
+        adversary.rejected_offspring_log_path = os.path.join(
+            reports_root, attack_storage_name + ".rejected.sqlite3"
+        )
+
     adversary.attack(n_attack_edge)
     pert_adj, pert_attr = adversary.get_pertubations()
 
@@ -179,13 +192,11 @@ def create_attack(attack_name, attack_configs, epsilon,
     }
     if debug_active and hasattr(adversary, "debug_info"):
         attack_artifacts.update({"debug_info": adversary.debug_info})
+    if isinstance(adversary, EvA02) and n_attack_edge > 0 and adversary.rejected_offspring_log_path is not None:
+        attack_artifacts["rejected_offspring_log"] = os.path.basename(adversary.rejected_offspring_log_path)
+    if getattr(adversary, "pareto_front", None) is not None:
+        attack_artifacts["pareto_front"] = adversary.pareto_front
 
-    attack_storage_name = attack_storage_label(
-        attack_name=attack_name, model_storage_name=model_storage_name,  
-        attack_configs=attack_configs, budget=overwrite_n_edges or epsilon, 
-        split_name=split_name, suffix=suffix
-    )
-    
     try:
         if save:
             os.makedirs(reports_root, exist_ok=True)

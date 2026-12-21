@@ -96,7 +96,7 @@ configs:
     num_population: 512
     num_cross_over: 30
     mutation_toggle_rate: 0.0
-    capacity: 256
+    capacity: 64
     mutation_method: "idx_mutation"
     mutation_config:
       radius: 0.5
@@ -203,6 +203,22 @@ configs:
     mutation_config:
       radius: 0.5
     k_hops: 2
+
+  EvA02:
+    n_steps: 1024
+    mutation_rate: 0.02
+    tournament_size: 2
+    num_population: 512
+    mutation_toggle_rate: 0.0
+    capacity: 64
+    algorithm: "moead"  # "moead" or "nsga2"
+    theta: 9  # PBI penalty, used by moead only
+    crossover_method: "r3"  # "variable_length" or "r3"; each algorithm uses its own version
+    mutation_method: "idx_mutation_mo"
+    mutation_config:
+      radius: 0.5
+    k_hops: 2
+
 
 arxiv_configs:
   PRBCD:

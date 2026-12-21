@@ -3,11 +3,19 @@ import json
 import torch
 from ml_collections import ConfigDict
 import hashlib
+from datetime import datetime
 
 import logging
 logger = logging.getLogger(__name__)
 logger.propagate = True
 logger.setLevel(logging.DEBUG)
+
+def dated_dir(root):
+    """Return today's folder under root (e.g. data/logs/20261217), creating it if needed."""
+    path = os.path.join(root, datetime.now().strftime("%Y%m%d"))
+    os.makedirs(path, exist_ok=True)
+    return path
+
 
 def load_split_files(splits_root, make_if_not_exists=False, **kwargs):
     split_files = []

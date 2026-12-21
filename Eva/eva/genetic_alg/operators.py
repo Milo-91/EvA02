@@ -3,6 +3,7 @@ from copy import deepcopy
 import torch
 from evotorch.core import Problem, SolutionBatch
 from evotorch.operators.base import CopyingOperator
+from evotorch.operators import CrossOver
 
 from eva.utils import triangular_column_indices, triangular_matrix_index
 from eva.utils import linear_to_triu_idx, triu_to_linear_idx
@@ -10,6 +11,340 @@ from torch_geometric.utils import degree
 
 from tqdm import tqdm
 import numpy as np
+
+
+class R3Crossover(CrossOver):
+    def __init__(
+        self,
+        problem,
+        *,
+        tournament_size=2,
+        min_length=1
+    ):
+        super().__init__(
+            problem,
+            tournament_size=tournament_size
+        )
+        self.min_length = min_length
+
+    # 因為R3 Crossover一次只會產生一個子代
+    def _compute_num_tournaments(self, batch):
+        return 2 * super()._compute_num_tournaments(batch)
+
+    @torch.no_grad()
+    def _do_tournament(self, batch: SolutionBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        fronts = batch.arg_pareto_sort(crowdsort=True).fronts
+        ordered = torch.cat([
+            torch.as_tensor(front, dtype=torch.long, device=batch.device)
+            for front in fronts
+        ])
+        priority = torch.empty_like(ordered)
+        priority[ordered] = torch.arange(len(batch), device=batch.device)
+        
+        candidates = self.problem.make_randint(
+            (self._compute_num_tournaments(batch), self._tournament_size),
+            n=len(batch),
+            device=batch.device
+        )
+
+        winner_columns = priority[candidates].argmin(dim=1, keepdim=True)
+        winners = candidates.gather(1, winner_columns).squeeze(1)
+        parents = batch.values[winners]
+        midpoint = len(parents) // 2
+        return parents[:midpoint], parents[midpoint:]
+
+    def _to_set(self, genes):
+        # Same as _create_perturbed_graph: a repeated edge is flipped once.
+        return torch.unique(genes[genes != -1])
+
+    def _r3_crossover(self, first, second):
+        budget = first.numel()
+
+        genes_a = self._to_set(first)
+        genes_b = self._to_set(second)
+
+        # Intersection
+        common = genes_a[torch.isin(genes_a, genes_b)]
+
+        # Symmetric difference
+        only_a = genes_a[~torch.isin(genes_a, genes_b)]
+        only_b = genes_b[~torch.isin(genes_b, genes_a)]
+        diff = torch.cat((only_a, only_b))
+
+        # Check feasibility to prevent an infinite loop
+        if common.numel() + diff.numel() < self.min_length:
+            raise ValueError("Cannot generate a feasible offspring")
+
+        # R3 crossover
+        while True:
+            mask = torch.rand(
+                diff.numel(),
+                device=first.device
+            ) < 0.5
+
+            edges = torch.cat((common, diff[mask]))
+
+            # Retry if the offspring is too short or too long
+            if self.min_length <= edges.numel() <= budget:
+                break
+
+        # Padding
+        child = torch.full_like(first, -1)
+        child[:edges.numel()] = edges
+
+        return child
+
+    def _r3_crossover(self, first, second):
+        budget = first.numel()
+
+        genes_a = self._to_set(first)
+        genes_b = self._to_set(second)
+
+        # Intersection
+        common = genes_a[torch.isin(genes_a, genes_b)]
+
+        # Symmetric difference
+        only_a = genes_a[~torch.isin(genes_a, genes_b)]
+        only_b = genes_b[~torch.isin(genes_b, genes_a)]
+        diff = torch.cat((only_a, only_b))
+
+        if (
+            common.numel() + diff.numel() < self.min_length
+            or common.numel() > budget
+        ):
+            raise ValueError("No feasible R3 offspring exists")
+
+        # Random respectful recombination
+        # Resample if length constraints are violated
+        while True:
+            mask = torch.rand(
+                diff.numel(),
+                device=first.device
+            ) < 0.5
+
+            edges = torch.cat((common, diff[mask]))
+
+            if self.min_length <= edges.numel() <= budget:
+                break
+
+        # Padding
+        child = torch.full_like(first, -1)
+        child[:edges.numel()] = edges
+
+        return child
+
+    @torch.no_grad()
+    def _do_cross_over(
+        self,
+        parents1: torch.Tensor,
+        parents2: torch.Tensor
+    ) -> SolutionBatch:
+
+        num_pairs, budget = parents1.shape
+
+        child_values = parents1.new_empty(
+            (num_pairs, budget)
+        )
+
+        for i in range(num_pairs):
+            first = parents1[i]
+            second = parents2[i]
+
+            child = self._r3_crossover(first, second)
+
+
+            child_values[i] = child
+
+        return self._make_children_batch(child_values)
+
+class MOEADR3Crossover(R3Crossover):
+    """R3 crossover that mates two random neighbors of each subproblem (one child each)."""
+
+    def set_neighbor(self, lamb, neighbors):
+        self._lamb = lamb
+        self._neighbors = neighbors
+
+    def _to_set(self, genes):
+        # Same as _create_perturbed_graph: a repeated edge is flipped once.
+        return torch.unique(genes[genes != -1])
+
+    @torch.no_grad()
+    def _do_tournament(self, batch: SolutionBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        neighbors = self._neighbors.to(batch.device)
+
+        indices = torch.multinomial(
+            torch.ones_like(neighbors, dtype=torch.float32),
+            num_samples=2,
+            replacement=False
+        )
+
+        parents_indices = neighbors.gather(1, indices)
+
+        parents1 = batch.values[parents_indices[:, 0]].clone()
+        parents2 = batch.values[parents_indices[:, 1]].clone()
+
+        return parents1, parents2
+
+
+class VariableLengthCrossover(CrossOver):
+    def __init__(self, problem, *, tournament_size=2, p_c=0.9):
+        super().__init__(problem, tournament_size=tournament_size)
+        self.p_c = p_c
+
+    @torch.no_grad()
+    def _do_tournament(self, batch: SolutionBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        fronts = batch.arg_pareto_sort(crowdsort=True).fronts
+        ordered = torch.cat([
+            torch.as_tensor(front, dtype=torch.long, device=batch.device)
+            for front in fronts
+        ])
+        priority = torch.empty_like(ordered)
+        priority[ordered] = torch.arange(len(batch), device=batch.device)
+        
+        candidates = self.problem.make_randint(
+            (self._compute_num_tournaments(batch), self._tournament_size),
+            n=len(batch),
+            device=batch.device
+        )
+
+        winner_columns = priority[candidates].argmin(dim=1, keepdim=True)
+        winners = candidates.gather(1, winner_columns).squeeze(1)
+        parents = batch.values[winners]
+        midpoint = len(parents) // 2
+        return parents[:midpoint], parents[midpoint:]
+
+    def _unique_and_pad(self, genes):
+        unique_edges = torch.unique(genes[genes != -1], sorted=True)
+        padded = torch.full_like(genes, -1)
+        padded[:unique_edges.numel()] = unique_edges
+        return padded
+
+    def _one_point_crossover(self, first, second):
+        """Exchange tails, deduplicate edges, and pad to the original width."""
+        budget = first.numel()
+        genes_a = first[first != -1]
+        genes_b = second[second != -1]
+        len_a, len_b = genes_a.numel(), genes_b.numel()
+    
+        if len_a + len_b < 2:
+            return first.clone(), second.clone()
+    
+        min_diff = max(1 - len_b, len_a - budget)
+        max_diff = min(budget - len_b, len_a - 1)
+    
+        min_cut_a = max(0, min_diff)
+        max_cut_a = min(len_a, len_b + max_diff)
+        cut_a = torch.randint(
+            min_cut_a, max_cut_a + 1, (),
+            device=first.device
+        ).item()
+        # print('cut a: ', cut_a)
+    
+        min_cut_b = max(0, cut_a - max_diff)
+        max_cut_b = min(len_b, cut_a - min_diff)
+        cut_b = torch.randint(
+            min_cut_b, max_cut_b + 1, (),
+            device=first.device
+        ).item()
+        # print('cut b: ', cut_b)
+    
+        edges_a = torch.cat((genes_a[:cut_a], genes_b[cut_b:]))
+        edges_b = torch.cat((genes_b[:cut_b], genes_a[cut_a:]))
+    
+        child_a = torch.full_like(first, -1)
+        child_b = torch.full_like(second, -1)
+        child_a[:edges_a.numel()] = edges_a
+        child_b[:edges_b.numel()] = edges_b
+
+        # return self._unique_and_pad(child_a), self._unique_and_pad(child_b)
+        return child_a, child_b
+
+    def _variable_length_uniform_crossover(self, first, second):
+        """Swap matched non-padding loci with probability 1/2."""
+        valid_a = torch.where(first != -1)[0]
+        valid_b = torch.where(second != -1)[0]
+        count = min(valid_a.numel(), valid_b.numel())
+    
+        child_a, child_b = first.clone(), second.clone()
+        if count == 0:
+            return child_a, child_b
+    
+        if valid_a.numel() == valid_b.numel():
+            matched_a, matched_b = valid_a, valid_b
+        else:
+            order_a = torch.randperm(valid_a.numel(), device=first.device)[:count]
+            order_b = torch.randperm(valid_b.numel(), device=second.device)[:count]
+            matched_a = valid_a[order_a]
+            matched_b = valid_b[order_b]
+    
+        swap = torch.rand(count, device=first.device) < 0.5
+        loci_a = matched_a[swap]
+        loci_b = matched_b[swap]
+    
+        child_a[loci_a] = second[loci_b]
+        child_b[loci_b] = first[loci_a]
+
+        # return self._unique_and_pad(child_a), self._unique_and_pad(child_b)
+        return child_a, child_b
+
+
+    def _do_cross_over(self, parents1: torch.Tensor, parents2: torch.Tensor) -> SolutionBatch:
+        num_pairs, budget = parents1.shape
+        child_values = parents1.new_empty((2 * num_pairs, budget))
+    
+        for i in range(num_pairs):
+            first = parents1[i]
+            second = parents2[i]
+            # uniform crossover
+            if torch.rand((), device=first.device) < self.p_c:
+                # print('do uniform crossover')
+                # print('parents1: ', first)
+                # print('parents2: ', second)
+                child_a, child_b = self._variable_length_uniform_crossover(first, second)
+                # print('child1: ', child_a)
+                # print('child2: ', child_b)
+            else:
+                child_a, child_b = first.clone(), second.clone()
+            # one-point crossover
+            if torch.rand((), device=first.device) < 1 - self.p_c:
+                # print('do one point crossover')
+                # print('parents1: ', first)
+                # print('parents2: ', second)
+                child_a, child_b = self._one_point_crossover(child_a, child_b)
+                # print('parents1: ', child_a)
+                # print('parents2: ', child_b)
+    
+            child_values[2 * i] = child_a
+            child_values[2 * i + 1] = child_b
+    
+        return self._make_children_batch(child_values)
+
+class MOEADVariableLengthCrossover(VariableLengthCrossover):
+    def set_neighbor(self, lamb, neighbors):
+        self._lamb = lamb
+        self._neighbors = neighbors
+
+    def _do_tournament(self, batch):
+        neighbors = self._neighbors.to(batch.device)
+
+        indices = torch.multinomial(
+            torch.ones_like(neighbors, dtype=torch.float32),
+            num_samples=2,
+            replacement=False
+        )
+
+        parents_indices = neighbors.gather(1, indices)
+
+        parents1 = batch.values[parents_indices[:, 0]].clone()
+        parents2 = batch.values[parents_indices[:, 1]].clone()
+
+        return parents1, parents2
+
+    # 只留下一組child
+    def _do_cross_over(self, parents1, parents2):
+        children = super()._do_cross_over(parents1, parents2)
+        return self._make_children_batch(children.values[::2].clone())
+
 
 def temperature_sampling_from_vector(x, idx, num_samples, temperature=1.0):
     """
@@ -659,3 +994,89 @@ class IdxMutation3(GraphMutation):
         data[mutation_mask] = new_pop
 
         return result
+
+class IdxMutation_MO(GraphMutation):
+    def __init__(self, problem, idx_attack, n_nodes, mutation_rate=0.1, adversary=None):
+        super().__init__(problem)
+        self.mutation_rate = mutation_rate
+        self.idx_attack =idx_attack.clone() if isinstance(idx_attack, torch.Tensor) else torch.tensor(idx_attack)
+        self.n_nodes = n_nodes
+        self.adversary = adversary
+        self.initial_mutation_rate = mutation_rate
+        self.last_variance= -1
+        self.population_var = -1
+        self.step=0
+
+    def _unique_and_pad(self, genes):
+        unique_edges = torch.unique(genes[genes != -1], sorted=True)
+        padded = torch.full_like(genes, -1)
+        padded[:unique_edges.numel()] = unique_edges
+        return padded
+
+    @torch.no_grad()
+    def _do(self, batch: SolutionBatch) -> SolutionBatch:
+        result = deepcopy(batch)
+        data = result.access_values()
+        valid = data != -1
+        sampled = torch.rand(size=data.shape, device=data.device) < self.mutation_rate
+        mutation_mask = sampled & valid
+        mutant_data = data[mutation_mask]
+
+        number_idx_attack = min(20, len(self.idx_attack))
+        i_j_temp = torch.stack([torch.tensor(self.idx_attack)[torch.randint(0, number_idx_attack, mutant_data.shape)],torch.randint(0, self.n_nodes, mutant_data.shape)]).permute(1,0)
+        mask_swap = (i_j_temp[:,0] > i_j_temp[:, 1])
+        i_j_temp[mask_swap] = i_j_temp[mask_swap][:, [1, 0]]
+        
+        mask_equal = (i_j_temp[:,0] == i_j_temp[:, 1])
+        i_j_temp[mask_equal] = torch.tensor([self.idx_attack[0], self.idx_attack[1]])
+        new_pop = triu_to_linear_idx(self.n_nodes, i_j_temp[:, 0], i_j_temp[:, 1]).to(data.device)
+        
+        new_perm = torch.randperm(new_pop.shape[0])
+        data[mutation_mask] = new_pop[new_perm]
+
+        '''
+        for i in range(len(data)):
+            data[i] = self._unique_and_pad(data[i])
+        '''
+
+        return result
+
+    def update_locals(self, population, **kwargs):
+        
+
+        best_perturbation = self.adversary.searcher.status["obj0_pop_best"].values
+        attr_adversary, adj_adversary = self.adversary._create_perturbed_graph(self.adversary.attr, self.adversary.adj, best_perturbation)
+        model = self.adversary.model
+        logits = model(attr_adversary, adj_adversary)
+        labels = self.adversary.labels
+        preds = logits.max(1)[1].type_as(labels)
+        self.idx_attack = self.adversary.idx_attack[torch.where((preds[self.adversary.idx_attack] == labels[self.adversary.idx_attack]))[0].cpu()]
+        self.idx_attack = self.idx_attack[torch.randperm(len(self.idx_attack))]
+
+class PositiveIntMutation_MO(GraphMutation):
+    def __init__(self, problem, mutation_rate=0.1, toggle_rate=0.0):
+        super().__init__(problem)
+        self.mutation_rate = mutation_rate
+        self.toggle_rate = toggle_rate
+
+    def _unique_and_pad(self, genes):
+        unique_edges = torch.unique(genes[genes != -1], sorted=True)
+        padded = torch.full_like(genes, -1)
+        padded[:unique_edges.numel()] = unique_edges
+        return padded
+    
+    @torch.no_grad()
+    def _do(self, batch: SolutionBatch) -> SolutionBatch:
+        result = deepcopy(batch)
+        data = result.access_values()
+        mutation_mask = torch.rand(size=data.shape, device=data.device) < self.mutation_rate
+        mutant_data = data[mutation_mask]
+        toggle_mutations = torch.rand(size=mutant_data.shape, device=mutant_data.device) < self.toggle_rate
+        new_vals = torch.randint(-1, self.problem.upper_bounds, size=mutant_data.shape, device=data.device)
+        new_vals[(mutant_data >= 0) & toggle_mutations] = -1
+        new_vals[(mutant_data < 0) & (~toggle_mutations)] = -1
+        data[mutation_mask] = new_vals
+        return result
+
+    def update_locals(self, population, **kwargs):
+        pass

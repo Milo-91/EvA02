@@ -13,7 +13,7 @@ from torch_geometric.utils import k_hop_subgraph
 
 from gnn_setup.attacks.base_attack import SparseAttack 
 
-from eva.genetic_alg.operators import PositiveIntMutation, AdaptiveIntMutation, VarinacePreservingMutation, IdxMutation, LocalIdxMutation, MarginMutation, PriorMutation, IdxMutation2, IdxMutation3, IdxControl
+from eva.genetic_alg.operators import PositiveIntMutation, AdaptiveIntMutation, VarinacePreservingMutation, IdxMutation, LocalIdxMutation, MarginMutation, PriorMutation, IdxMutation2, IdxMutation3, IdxControl, IdxMutation_MO
 from eva.utils import linear_to_triu_idx
 
 class EvAttack(SparseAttack):
@@ -77,6 +77,8 @@ class EvAttack(SparseAttack):
             return IdxMutation3(problem, idx_attack, n_nodes, mutation_rate=self.mutation_rate, adversary=self)
         elif self.mutation_method == 'idx_control':
             return IdxControl(problem, idx_attack, n_nodes, mutation_rate=self.mutation_rate, adversary=self)
+        elif self.mutation_method == 'idx_mutation_mo':
+            return IdxMutation_MO(problem, idx_attack, n_nodes, mutation_rate=self.mutation_rate, adversary=self)
          
     def _attack(self, n_perturbations: int, **kwargs):
         self.best_perturbation = self.find_optimal_perturbation(n_perturbations) # Attack is done in this step
@@ -161,6 +163,12 @@ class EvAttack(SparseAttack):
                                     model=model, mask_test=mask_attack, device=device)
 
         return metric_result
+
+    def _evaluate_mo_sparse_perturbation(self, attr, adj, labels, mask_attack, perturbation, model, device=None):
+        budget = (perturbation.values > 0).sum()
+        metric_result = self._evaluate_sparse_perturbation(attr, adj, labels, mask_attack, perturbation, model, device=device)
+
+        return torch.tensor([metric_result, budget], dtype=torch.float32)
 
     @staticmethod
     def _metric(attr, adj, labels, model, mask_test, perturbation_adj=None, device=None):

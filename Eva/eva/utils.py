@@ -1,5 +1,36 @@
 import torch
 import numpy as np
+
+
+def pad_random_prefixes(values: torch.Tensor, *, generator=None) -> torch.Tensor:
+    """Keep a uniformly sampled nonempty prefix of each row of integer genes."""
+    rows, width = values.shape
+    if width == 0:
+        return values.clone()
+    lengths = torch.randint(
+        1, width + 1, (rows, 1), device=values.device, generator=generator
+    )
+    columns = torch.arange(width, device=values.device)
+    return values.masked_fill(columns >= lengths, -1)
+
+def pad_random_prefixes_by_lambda(values: torch.Tensor, lamb: torch.Tensor, *, min_length=1) -> torch.Tensor:
+
+    rows, width = values.shape
+    if width == 0:
+        return values.clone()
+
+    assert lamb.shape == (rows, 2)
+    assert 1 <= min_length <= width
+
+    lamb = lamb.to(values.device)
+
+    lengths = (
+        min_length + lamb[:, 1] * (width - min_length)
+    ).round().long().unsqueeze(1)
+
+    columns = torch.arange(width, device=values.device)
+    return values.masked_fill(columns >= lengths, -1)
+
 def linear_to_triu_idx(n, lin_idx):
     """Linear index to upper triangular matrix without diagonal. This is
     similar to
